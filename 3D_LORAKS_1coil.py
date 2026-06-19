@@ -1,10 +1,11 @@
 """Classic single-coil 3D LORAKS reconstruction.
 
 This standalone file contains only the calibrationless 3D LORAKS method from
-``LORAKS.py``. It supports single-coil 3D k-space data with a matching 3D
-sampling mask:
+``LORAKS.py``. It supports single-coil 3D k-space data with either a matching
+3D sampling mask or a leading singleton coil dimension:
 
     k_data.shape == k_mask.shape == (N1, N2, N3)
+    k_data.shape == (1, N1, N2, N3), k_mask.shape == (N1, N2, N3)
 
 Only the 3D C-matrix formulation is implemented. S/W matrices, VCC, and 3D
 FFT-accelerated variants are not included.
@@ -40,9 +41,11 @@ def p_loraks(
     Parameters
     ----------
     k_data:
-        Zero-filled measured 3D k-space data, shape ``(N1, N2, N3)``.
+        Zero-filled measured 3D k-space data, shape ``(N1, N2, N3)`` or
+        ``(1, N1, N2, N3)`` for a single-coil array with an explicit coil axis.
     k_mask:
-        Binary sampling mask with the same shape as ``k_data``.
+        Sampling mask with shape ``(N1, N2, N3)``. Float masks are accepted and
+        interpreted as sampled where ``k_mask != 0``.
     rank:
         Signal subspace rank for the local 3D C-matrix.
     R:
@@ -68,7 +71,7 @@ def p_loraks(
     Returns
     -------
     np.ndarray
-        Reconstructed 3D k-space data with the same shape as ``k_data``.
+        Reconstructed k-space data with the same shape as the input ``k_data``.
     """
 
     if alg is None:
@@ -76,7 +79,7 @@ def p_loraks(
     if max_iter is None:
         max_iter = 1000 if alg == 1 else 50
 
-    k_data, k_mask = _validate_3d_inputs(k_data, k_mask)
+    k_data, k_mask, output_shape = _validate_3d_inputs(k_data, k_mask)
     _validate_3d_options(loraks_type, vcc)
 
     if alg in (3, 4):
@@ -116,7 +119,7 @@ def p_loraks(
     else:
         missing = np.flatnonzero(~mask_vec)
         if missing.size == 0:
-            return data.reshape(k_data.shape)
+            return data.reshape(output_shape)
         mm_r = mm[missing]
 
         def embed_missing(x: Array) -> Array:
@@ -180,7 +183,7 @@ def p_loraks(
         if iteration == max_iter:
             print("Maximum number of iterations reached")
 
-    return z.reshape(k_data.shape)
+    return z.reshape(output_shape)
 
 
 def P_LORAKS(
@@ -211,18 +214,33 @@ def P_LORAKS(
     )
 
 
-def _validate_3d_inputs(k_data: Array, k_mask: Array) -> Tuple[Array, Array]:
+def _validate_3d_inputs(k_data: Array, k_mask: Array) -> Tuple[Array, Array, Tuple[int, ...]]:
     k_data = np.asarray(k_data)
-    k_mask = np.asarray(k_mask).astype(bool, copy=False)
+    k_mask = np.asarray(k_mask)
 
-    if k_data.ndim != 3:
-        raise ValueError("k_data must be a single-coil 3D k-space array")
+    output_shape = k_data.shape
+    if k_data.ndim == 4 and k_data.shape[0] == 1:
+        k_data = k_data[0]
+    elif k_data.ndim != 3:
+        raise ValueError(
+            "k_data must have shape (N1, N2, N3) or (1, N1, N2, N3) "
+            "for single-coil 3D k-space"
+        )
+
+    if k_mask.ndim == 4 and k_mask.shape[0] == 1:
+        k_mask = k_mask[0]
     if k_mask.shape != k_data.shape:
-        raise ValueError("k_mask must have the same 3D shape as k_data")
+        raise ValueError(
+            "k_mask must have shape (N1, N2, N3), matching the 3D k-space "
+            f"shape after removing any singleton coil axis; got {k_mask.shape} "
+            f"for k-space shape {k_data.shape}"
+        )
+
+    k_mask = k_mask != 0
     if not np.iscomplexobj(k_data):
         k_data = k_data.astype(np.complex128)
 
-    return k_data, k_mask
+    return k_data, k_mask, output_shape
 
 
 def _validate_3d_options(loraks_type: Optional[str], vcc: bool) -> None:
