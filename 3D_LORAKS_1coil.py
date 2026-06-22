@@ -35,6 +35,7 @@ def p_loraks(
     tol: float = 1e-3,
     max_iter: Optional[int] = None,
     vcc: bool = False,
+    density_comp: Optional[Array] = None,
 ) -> Array:
     """Calibrationless single-coil 3D LORAKS reconstruction.
 
@@ -67,6 +68,13 @@ def p_loraks(
         50 otherwise.
     vcc:
         Virtual conjugate coils are not supported for this single-coil 3D path.
+    density_comp:
+        Optional density-compensation weights on the same 3D Cartesian grid as
+        ``k_data`` and ``k_mask``. These weights are used only in the
+        regularized data-consistency term (``lambda_param > 0``). With exact
+        data consistency (``lambda_param == 0``), sampled values are fixed and
+        density compensation should be applied before gridding if the source
+        data are non-Cartesian.
 
     Returns
     -------
@@ -80,6 +88,7 @@ def p_loraks(
         max_iter = 1000 if alg == 1 else 50
 
     k_data, k_mask, output_shape = _validate_3d_inputs(k_data, k_mask)
+    density_weights = _validate_density_comp_3d(density_comp, k_mask)
     _validate_3d_options(loraks_type, vcc)
 
     if alg in (3, 4):
@@ -101,6 +110,8 @@ def p_loraks(
     ph_m = lambda x: _loraks_operator_3d_c(x, (n1, n2, n3), radius, adjoint=True)
 
     data = (k_data * k_mask).reshape(-1)
+    data_weights = density_weights.reshape(-1)
+    weighted_data = data_weights * data
     mm = ph_m(p_m(np.ones(n1 * n2 * n3, dtype=k_data.dtype)))
     mask_vec = k_mask.reshape(-1)
 
@@ -113,7 +124,7 @@ def p_loraks(
     z = data.copy()
 
     if lambda_param > 0:
-        ah_a = mask_vec.astype(mm.dtype, copy=False) + lambda_param * mm
+        ah_a = data_weights.astype(mm.dtype, copy=False) + lambda_param * mm
         if alg == 1:
             ah_a_inv = _safe_inverse(ah_a)
     else:
@@ -136,14 +147,19 @@ def p_loraks(
         if lambda_param > 0:
             if alg == 1:
                 projected = ph_m(_project_onto_basis(local_matrix, basis))
-                z = ah_a_inv * (data + lambda_param * projected)
+                z = ah_a_inv * (weighted_data + lambda_param * projected)
             else:
 
                 def matvec(x: Array) -> Array:
                     projected = _project_onto_basis(p_m(x), basis)
                     return ah_a * x - lambda_param * ph_m(projected)
 
-                z, flag, relres, pcg_iter = _pcg(matvec, data, tol=1e-6, max_iter=50)
+                z, flag, relres, pcg_iter = _pcg(
+                    matvec,
+                    weighted_data,
+                    tol=1e-6,
+                    max_iter=50,
+                )
                 _warn_if_pcg_failed(flag, relres, pcg_iter)
         else:
             if alg == 1:
@@ -197,6 +213,7 @@ def P_LORAKS(
     tol: float = 1e-3,
     max_iter: Optional[int] = None,
     VCC: bool = False,
+    density_comp: Optional[Array] = None,
 ) -> Array:
     """MATLAB-style alias for :func:`p_loraks`."""
 
@@ -211,6 +228,7 @@ def P_LORAKS(
         tol=tol,
         max_iter=max_iter,
         vcc=VCC,
+        density_comp=density_comp,
     )
 
 
@@ -241,6 +259,30 @@ def _validate_3d_inputs(k_data: Array, k_mask: Array) -> Tuple[Array, Array, Tup
         k_data = k_data.astype(np.complex128)
 
     return k_data, k_mask, output_shape
+
+
+def _validate_density_comp_3d(density_comp: Optional[Array], k_mask: Array) -> Array:
+    if density_comp is None:
+        return k_mask.astype(np.float64, copy=False)
+
+    density_comp = np.asarray(density_comp, dtype=np.float64)
+    if density_comp.ndim == 4 and density_comp.shape[0] == 1:
+        density_comp = density_comp[0]
+    if density_comp.shape != k_mask.shape:
+        raise ValueError(
+            "density_comp must have shape (N1, N2, N3), matching the 3D "
+            f"sampling mask; got {density_comp.shape} for mask shape {k_mask.shape}"
+        )
+    if not np.all(np.isfinite(density_comp)):
+        raise ValueError("density_comp must contain only finite values")
+    if np.any(density_comp < 0):
+        raise ValueError("density_comp must be non-negative")
+    if np.any(k_mask) and np.any(density_comp[k_mask] <= 0):
+        raise ValueError("density_comp must be positive at sampled k-space locations")
+
+    weights = np.zeros(k_mask.shape, dtype=np.float64)
+    weights[k_mask] = density_comp[k_mask]
+    return weights
 
 
 def _validate_3d_options(loraks_type: Optional[str], vcc: bool) -> None:
